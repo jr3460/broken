@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">Ride2Ride Dispatch</string>
+    <string name="accessibility_service_description">Scout Service for Ride2Ride Dispatch</string>
+
+    <string name="channel_name">Ride2Ride Dispatch Service</string>
+    <string name="notification_title">Ride2Ride Dispatch Active</string>
+    <string name="notification_content">Scouting and Ledger services are running.</string>
 </resources>

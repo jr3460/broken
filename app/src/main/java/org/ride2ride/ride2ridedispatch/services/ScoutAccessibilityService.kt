@@ -1,84 +1,107 @@
 package org.ride2ride.ride2ridedispatch.services
 
+import android.annotation.SuppressLint
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
-import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 
+@SuppressLint("AccessibilityService")
 class ScoutAccessibilityService : AccessibilityService() {
 
-    private val TAG = "R2R_Scout"
+    private var isOfferActive = false
 
-    // Storage for the current "Scouted" offer
-    private var currentFare = ""
-    private var currentTime = ""
-    private var currentDist = ""
-    private var currentRating = ""
+    private var fare = "0.0"
+    private var surge = "0.0"
+    private var pTime = "0"
+    private var pDist = "0.0"
+    private var tTime = "0"
+    private var tDist = "0.0"
+    private var rating = ""
+    private var rideType = "Uber"
 
-    // Regex patterns
     private val fareRegex = Regex("\\$(\\d+\\.\\d{2})")
     private val timeRegex = Regex("(\\d+)\\s*(min|mins)")
-    private val distanceRegex = Regex("(\\d+\\.?\\d*)\\s*mi")
+    private val distRegex = Regex("(\\d+\\.?\\d*)\\s*mi")
+    private val typeRegex = Regex("UberX|UberXL|Comfort|Premier|Black|Green", RegexOption.IGNORE_CASE)
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val rootNode = rootInActiveWindow ?: return
+        val fareFound = lookForFare(rootNode)
 
-        // Reset data before a new scan
-        val foundSomething = captureOfferDetails(rootNode)
+        if (fareFound && !isOfferActive) {
+            isOfferActive = true
+            resetBins()
+            captureOfferDetails(rootNode)
 
-        if (foundSomething) {
-            // Signal the Black Box Service to show the button with this data
-            val intent = Intent(this, BlackBoxService::class.java).apply {
-                putExtra("FARE", currentFare)
-                putExtra("TIME", currentTime)
-                putExtra("DIST", currentDist)
-                putExtra("RATING", currentRating)
+            val startIntent = Intent(this, BlackBoxService::class.java).apply {
+                putExtra("FARE", fare)
+                putExtra("SURGE", surge)
+                putExtra("P_TIME", pTime)
+                putExtra("P_DIST", pDist)
+                putExtra("T_TIME", tTime)
+                putExtra("T_DIST", tDist)
+                putExtra("RATE", rating)
+                putExtra("TYPE", rideType)
             }
-            startService(intent)
-        }
+            startService(startIntent)
 
+        } else if (!fareFound && isOfferActive) {
+            isOfferActive = false
+            val stopIntent = Intent(this, BlackBoxService::class.java).apply {
+                action = "STOP_SERVICE"
+            }
+            startService(stopIntent)
+        }
         rootNode.recycle()
     }
 
-    private fun captureOfferDetails(node: AccessibilityNodeInfo?): Boolean {
+    private fun lookForFare(node: AccessibilityNodeInfo?): Boolean {
         if (node == null) return false
-        var found = false
+        val text = node.text?.toString() ?: ""
+        if (fareRegex.containsMatchIn(text)) return true
+        for (i in 0 until node.childCount) {
+            if (lookForFare(node.getChild(i))) return true
+        }
+        return false
+    }
 
-        val text = node.text?.toString()?.lowercase()
-        if (text != null) {
-            // Fare detection
-            fareRegex.find(text)?.let {
-                currentFare = it.value
-                found = true
+    private fun captureOfferDetails(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        val text = node.text?.toString() ?: ""
+
+        if (text.isNotEmpty()) {
+            val lowerText = text.lowercase()
+
+            typeRegex.find(text)?.let { rideType = it.value }
+
+            if (text.startsWith("+")) {
+                surge = text.replace(Regex("[^0-9.]"), "")
+            } else if (fare == "0.0") {
+                fareRegex.find(text)?.let { fare = it.value.replace("$", "") }
             }
-            // Time detection
-            timeRegex.find(text)?.let {
-                currentTime = it.value
-                found = true
+
+            timeRegex.find(lowerText)?.let {
+                val clean = it.value.filter { c -> c.isDigit() }
+                if (pTime == "0") pTime = clean else if (tTime == "0") tTime = clean
             }
-            // Distance detection
-            distanceRegex.find(text)?.let {
-                currentDist = it.value
-                found = true
+            distRegex.find(lowerText)?.let {
+                val clean = it.value.replace(" mi", "").trim()
+                if (pDist == "0.0") pDist = clean else if (tDist == "0.0") tDist = clean
             }
-            // Rating detection
-            if (text.contains("★") || text.matches(Regex(".*\\d\\.\\d{1,2}.*"))) {
-                currentRating = text
-                found = true
-            }
+
+            if (text.contains("★")) rating = text
         }
 
         for (i in 0 until node.childCount) {
-            if (captureOfferDetails(node.getChild(i))) found = true
+            captureOfferDetails(node.getChild(i))
         }
-        return found
+    }
+
+    private fun resetBins() {
+        fare = "0.0"; surge = "0.0"; pTime = "0"; pDist = "0.0"; tTime = "0"; tDist = "0.0"; rating = ""; rideType = "Uber"
     }
 
     override fun onInterrupt() {}
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        Log.d(TAG, "Scout Eyes Linked to Black Box.")
-    }
 }

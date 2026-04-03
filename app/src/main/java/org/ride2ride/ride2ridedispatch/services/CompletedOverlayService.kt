@@ -1,15 +1,15 @@
 package org.ride2ride.ride2ridedispatch.services
 
+import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.IBinder
-import android.view.Gravity
-import android.view.View
-import android.view.WindowManager
+import android.view.*
 import android.widget.Button
-import android.util.Log
+import org.ride2ride.ride2ridedispatch.utils.FileLogger
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
@@ -18,17 +18,13 @@ class CompletedOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var overlayView: View? = null
-    private val TAG = "R2R_Completed"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        showCompletedButton()
-    }
 
-    private fun showCompletedButton() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -36,48 +32,81 @@ class CompletedOverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            x = 50
-            y = 200
-            alpha = 0.6f // Translucent (Z:50)
+            gravity = Gravity.TOP or Gravity.START
+            x = 100
+            y = 100
         }
 
+        val fare = intent?.getStringExtra("FARE") ?: ""
+        val pTime = intent?.getStringExtra("P_TIME") ?: ""
+        val pDist = intent?.getStringExtra("P_DIST") ?: ""
+        val tTime = intent?.getStringExtra("T_TIME") ?: ""
+        val tDist = intent?.getStringExtra("T_DIST") ?: ""
+        val surge = intent?.getStringExtra("SURGE") ?: ""
+        val rate = intent?.getStringExtra("RATE") ?: ""
+
         val syncButton = Button(this).apply {
-            text = "FINISH & SYNC"
-            setBackgroundColor(android.graphics.Color.DKGRAY)
-            setTextColor(android.graphics.Color.CYAN)
-            setOnClickListener {
-                Log.d(TAG, "Syncing ride data to Drupal...")
-                syncDataToDrupal()
-                stopSelf() // Remove button once clicked
-            }
+            text = "FINISH & SYNC: $fare"
+            setBackgroundColor(Color.DKGRAY)
+            setTextColor(Color.CYAN)
+            alpha = 0.8f
+
+            // Handle Dragging
+            setOnTouchListener(object : View.OnTouchListener {
+                private var initialX = 0
+                private var initialY = 0
+                private var initialTouchX = 0f
+                private var initialTouchY = 0f
+
+                override fun onTouch(v: View, event: MotionEvent): Boolean {
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            initialX = params.x
+                            initialY = params.y
+                            initialTouchX = event.rawX
+                            initialTouchY = event.rawY
+                            return true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            params.x = initialX + (event.rawX - initialTouchX).toInt()
+                            params.y = initialY + (event.rawY - initialTouchY).toInt()
+                            windowManager.updateViewLayout(overlayView, params)
+                            return true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            // If it's a quick tap without much movement, perform the sync
+                            val diffX = Math.abs(event.rawX - initialTouchX)
+                            val diffY = Math.abs(event.rawY - initialTouchY)
+                            if (diffX < 10 && diffY < 10) {
+                                syncData(fare, pDist, pTime, tDist, tTime, surge, rate)
+                                overlayView?.let { windowManager.removeView(it) }
+                                overlayView = null
+                                stopSelf()
+                            }
+                            return true
+                        }
+                    }
+                    return false
+                }
+            })
         }
 
         overlayView = syncButton
         windowManager.addView(overlayView, params)
+        return START_STICKY
     }
 
-    private fun syncDataToDrupal() {
-        // Run network task off the main thread to prevent UI freezing
+    private fun syncData(f: String, pd: String, pt: String, td: String, tt: String, s: String, r: String) {
         thread {
             try {
-                // Bridge to the Drupal VPS
-                val url = URL("https://ride2ride.org/api/dispatch/receive")
-                val conn = url.openConnection() as HttpURLConnection
+                val conn = URL("https://ride2ride.org/api/dispatch/receive").openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-
-                val jsonPayload = "{\"status\": \"completed\", \"tablet\": \"Oukitel-RT7\"}"
-                conn.outputStream.write(jsonPayload.toByteArray())
-
-                if (conn.responseCode == 200) {
-                    Log.d(TAG, "Sync Successful: Drupal Vault Updated.")
-                } else {
-                    Log.e(TAG, "Sync Failed: ${conn.responseCode}")
-                }
+                val json = """{"fare":"$f","pDist":"$pd","pTime":"$pt","tDist":"$td","tTime":"$tt","surge":"$s","rate":"$r"}"""
+                conn.outputStream.write(json.toByteArray())
+                if (conn.responseCode != 200) FileLogger.logError(this, "SYNC", "Code: ${conn.responseCode}")
             } catch (e: Exception) {
-                Log.e(TAG, "Network Error: ${e.message}")
+                FileLogger.logError(this, "NET", e.message ?: "Sync Failed")
             }
         }
     }
