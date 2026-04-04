@@ -12,17 +12,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -36,6 +28,7 @@ import org.ride2ride.ride2ridedispatch.ui.theme.Ride2RideDispatchTheme
 
 class MainActivity : ComponentActivity() {
 
+    // Launcher for Notification Permission (Android 13+)
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
@@ -51,9 +44,36 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             Ride2RideDispatchTheme {
+                // State tracking for UI feedback
+                var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(this@MainActivity)) }
+
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     DispatchDashboard(
                         modifier = Modifier.padding(innerPadding),
+                        hasOverlay = hasOverlayPermission,
+                        onOpenSettings = { openAccessibilitySettings() },
+                        onOpenOverlaySettings = {
+                            openOverlaySettings()
+                            // Refresh state when they return
+                            hasOverlayPermission = Settings.canDrawOverlays(this@MainActivity)
+                        },
+                        onStopAll = { stopAllServices() }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Ensure the UI refreshes if permissions were granted while in Settings
+        setContent {
+            Ride2RideDispatchTheme {
+                val hasOverlayPermission = Settings.canDrawOverlays(this)
+                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                    DispatchDashboard(
+                        modifier = Modifier.padding(innerPadding),
+                        hasOverlay = hasOverlayPermission,
                         onOpenSettings = { openAccessibilitySettings() },
                         onOpenOverlaySettings = { openOverlaySettings() },
                         onStopAll = { stopAllServices() }
@@ -83,13 +103,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopAllServices() {
-        // Stop the active overlays
+        // 1. Stop the foreground services we control
         stopService(Intent(this, BlackBoxService::class.java))
         stopService(Intent(this, CompletedOverlayService::class.java))
 
-        Toast.makeText(this, "Overlays Stopped. Opening Settings...", Toast.LENGTH_SHORT).show()
+        // 2. Send a "Kill Switch" broadcast to the Scout Service
+        // This tells the Scout to stop parsing/logging even if Accessibility is still "ON"
+        val stopScoutIntent = Intent("org.ride2ride.ride2ridedispatch.STOP_SCOUT")
+        sendBroadcast(stopScoutIntent)
 
-        // Open settings so you can toggle the Scout OFF
+        Toast.makeText(this, "All Systems Idle. Opening Settings...", Toast.LENGTH_SHORT).show()
+
+        // 3. Open settings so you can manually toggle the Accessibility Switch off
         openAccessibilitySettings()
     }
 }
@@ -97,37 +122,58 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun DispatchDashboard(
     modifier: Modifier = Modifier,
+    hasOverlay: Boolean,
     onOpenSettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onStopAll: () -> Unit
 ) {
     Column(
-        modifier = modifier.fillMaxSize().padding(16.dp),
+        modifier = modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "Ride2Ride Dispatch: Scout Mode",
-            fontSize = 24.sp,
+            text = "Ride2Ride Dispatch",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.W900,
+            color = Color(0xFFFFBF00),
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+        Text(
+            text = "SYSTEM STATUS: ACTIVE",
+            fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 32.dp)
+            color = Color.Green,
+            modifier = Modifier.padding(bottom = 40.dp)
         )
 
-        Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-            Text("Enable Scout (Accessibility)")
+        Button(
+            onClick = onOpenSettings,
+            modifier = Modifier.fillMaxWidth().height(60.dp).padding(vertical = 4.dp)
+        ) {
+            Text("1. ENABLE SCOUT")
         }
 
-        Button(onClick = onOpenOverlaySettings, modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-            Text("Enable Black Box (Overlay)")
+        Button(
+            onClick = onOpenOverlaySettings,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (hasOverlay) Color(0xFF006600) else Color(0xFF444444)
+            ),
+            modifier = Modifier.fillMaxWidth().height(60.dp).padding(vertical = 4.dp)
+        ) {
+            Text(if (hasOverlay) "2. BLACK BOX READY" else "2. ENABLE BLACK BOX")
         }
 
-        // The "Master Switch" we discussed
+        Spacer(modifier = Modifier.height(40.dp))
+
+        // Master Kill Switch
         Button(
             onClick = onStopAll,
-            colors = ButtonDefaults.buttonColors(containerColor = Color.Red),
-            modifier = Modifier.fillMaxWidth().height(100.dp).padding(top = 32.dp)
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000)),
+            modifier = Modifier.fillMaxWidth().height(120.dp),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
         ) {
-            Text("STOP ALL SERVICES", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("STOP ALL SERVICES", color = Color.White, fontWeight = FontWeight.W900, fontSize = 20.sp)
         }
     }
 }

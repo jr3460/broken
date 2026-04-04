@@ -1,8 +1,21 @@
 <resources>
     <string name="app_name">Ride2Ride Dispatch</string>
-    <string name="accessibility_service_description">Scout Service for Ride2Ride Dispatch</string>
+    <string name="accessibility_service_description">Monitors the Uber Driver app to automate trip logging and provide a high-visibility amber overlay for active offers.</string>
 
     <string name="channel_name">Ride2Ride Dispatch Service</string>
-    <string name="notification_title">Ride2Ride Dispatch Active</string>
-    <string name="notification_content">Scouting and Ledger services are running.</string>
+    <string name="notification_title">Ride2Ride Dispatch: ACTIVE</string>
+    <string name="notification_content">Scout and Blackbox services are monitoring for offers.</string>
+
+    <string name="label_fetching">FETCHING FARE&#8230;</string>
+    <string name="label_radar">RADAR</string>
+    <string name="label_offer">OFFER</string>
+    <string name="btn_done">DONE</string>
+    <string name="btn_cancel">X</string>
+    <string name="tap_to_minimize">Tap to minimize</string>
+
+    <string name="system_status_active">SYSTEM STATUS: ACTIVE</string>
+    <string name="btn_enable_scout">1. ENABLE SCOUT</string>
+    <string name="btn_enable_blackbox">2. ENABLE BLACK BOX</string>
+    <string name="btn_blackbox_ready">2. BLACK BOX READY</string>
+    <string name="btn_stop_all">STOP ALL SERVICES</string>
 </resources>

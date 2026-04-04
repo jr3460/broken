@@ -1,106 +1,99 @@
 package org.ride2ride.ride2ridedispatch.services
 
-import android.annotation.SuppressLint
 import android.accessibilityservice.AccessibilityService
-import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import androidx.core.content.ContextCompat
+import android.content.Intent
+import org.ride2ride.ride2ridedispatch.utils.FileLogger
 
-@SuppressLint("AccessibilityService")
 class ScoutAccessibilityService : AccessibilityService() {
 
-    private var isOfferActive = false
+    private var lastProcessedTime: Long = 0
+    private val DEBOUNCE_DELAY = 500L // Ignore events faster than 500ms
 
-    private var fare = "0.0"
-    private var surge = "0.0"
-    private var pTime = "0"
-    private var pDist = "0.0"
-    private var tTime = "0"
-    private var tDist = "0.0"
-    private var rating = ""
-    private var rideType = "Uber"
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val currentTime = System.currentTimeMillis()
+        if (currentTime - lastProcessedTime < DEBOUNCE_DELAY) return
 
-    private val fareRegex = Regex("\\$(\\d+\\.\\d{2})")
-    private val timeRegex = Regex("(\\d+)\\s*(min|mins)")
-    private val distRegex = Regex("(\\d+\\.?\\d*)\\s*mi")
-    private val typeRegex = Regex("UberX|UberXL|Comfort|Premier|Black|Green", RegexOption.IGNORE_CASE)
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val rootNode = rootInActiveWindow ?: return
-        val fareFound = lookForFare(rootNode)
 
-        if (fareFound && !isOfferActive) {
-            isOfferActive = true
-            resetBins()
-            captureOfferDetails(rootNode)
+        val triggerKeywords = listOf("UberX", "Premier", "XL", "Uber Pet", "Comfort", "Accept", "Match", "Matched to trip")
+        val foundTrigger = triggerKeywords.find { findNodeByText(rootNode, it) != null }
 
-            val startIntent = Intent(this, BlackBoxService::class.java).apply {
-                putExtra("FARE", fare)
-                putExtra("SURGE", surge)
-                putExtra("P_TIME", pTime)
-                putExtra("P_DIST", pDist)
-                putExtra("T_TIME", tTime)
-                putExtra("T_DIST", tDist)
-                putExtra("RATE", rating)
-                putExtra("TYPE", rideType)
-            }
-            startService(startIntent)
+        if (foundTrigger == null) return
 
-        } else if (!fareFound && isOfferActive) {
-            isOfferActive = false
-            val stopIntent = Intent(this, BlackBoxService::class.java).apply {
-                action = "STOP_SERVICE"
-            }
-            startService(stopIntent)
+        val allText = mutableListOf<String>()
+        getAllTextNodes(rootNode, allText)
+
+        // Modified Logic: Still log map noise, but we will allow the overlay to trigger
+        // if a high-confidence keyword like "UberX" is found to ensure the app stays "awake".
+        val hasTripData = allText.any { it.contains("min", ignoreCase = true) || it.contains("mi", ignoreCase = true) }
+
+        if (!hasTripData && foundTrigger != "UberX" && foundTrigger != "Match") {
+            FileLogger.log(this, "SCOUT", "Ignored potential noise: $foundTrigger (No min/mi metrics).")
+            return
         }
-        rootNode.recycle()
+
+        lastProcessedTime = currentTime
+        val isRadar = findNodeByText(rootNode, "Match") != null && findNodeByText(rootNode, "Matched to trip") == null
+
+        FileLogger.log(this, "SCOUT", "SUCCESS: Detected $foundTrigger. Mode: ${if(isRadar) "RADAR" else "ASSIGNMENT"}")
+
+        parseUberOffer(allText, isRadar)
     }
 
-    private fun lookForFare(node: AccessibilityNodeInfo?): Boolean {
-        if (node == null) return false
-        val text = node.text?.toString() ?: ""
-        if (fareRegex.containsMatchIn(text)) return true
+    private fun parseUberOffer(textList: List<String>, isRadar: Boolean) {
+        try {
+            // Filter 1: Regex to ensure the string looks like a fare and contains a $
+            // Filter 2: Cap values at $500 to prevent IDs/Phone numbers from becoming $406,045 offers
+            val dollarValues = textList.filter { it.contains("$") }
+                .mapNotNull { it.replace(Regex("[^0-9.]"), "").toDoubleOrNull() }
+                .filter { it in 1.0..500.0 }
+
+            val fare = dollarValues.maxOrNull() ?: 0.0
+            val surgeLine = textList.find { it.contains("Surge", ignoreCase = true) }
+            val surge = surgeLine?.replace(Regex("[^0-9.]"), "")?.toDoubleOrNull() ?: 0.0
+
+            if (fare == 0.0) {
+                FileLogger.log(this, "SCOUT", "Offer Detected but Fare Parsed as $0.0 (Possible screen lag). Showing overlay anyway.")
+            } else {
+                FileLogger.log(this, "SCOUT", "Offer Parsed -> Total: $$fare, Surge: $$surge")
+            }
+
+            // Always trigger the broadcast if we made it this far, even if fare is 0.0
+            showOverlay(fare, surge, isRadar)
+
+        } catch (e: Exception) {
+            FileLogger.log(this, "SCOUT", "Parse Error: ${e.message}")
+        }
+    }
+
+    private fun findNodeByText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
+        if (node.text?.toString()?.contains(text, ignoreCase = true) == true) return node
         for (i in 0 until node.childCount) {
-            if (lookForFare(node.getChild(i))) return true
+            val child = node.getChild(i) ?: continue
+            val result = findNodeByText(child, text)
+            if (result != null) return result
         }
-        return false
+        return null
     }
 
-    private fun captureOfferDetails(node: AccessibilityNodeInfo?) {
-        if (node == null) return
-        val text = node.text?.toString() ?: ""
-
-        if (text.isNotEmpty()) {
-            val lowerText = text.lowercase()
-
-            typeRegex.find(text)?.let { rideType = it.value }
-
-            if (text.startsWith("+")) {
-                surge = text.replace(Regex("[^0-9.]"), "")
-            } else if (fare == "0.0") {
-                fareRegex.find(text)?.let { fare = it.value.replace("$", "") }
-            }
-
-            timeRegex.find(lowerText)?.let {
-                val clean = it.value.filter { c -> c.isDigit() }
-                if (pTime == "0") pTime = clean else if (tTime == "0") tTime = clean
-            }
-            distRegex.find(lowerText)?.let {
-                val clean = it.value.replace(" mi", "").trim()
-                if (pDist == "0.0") pDist = clean else if (tDist == "0.0") tDist = clean
-            }
-
-            if (text.contains("★")) rating = text
-        }
-
+    private fun getAllTextNodes(node: AccessibilityNodeInfo, list: MutableList<String>) {
+        if (node.text != null) list.add(node.text.toString())
         for (i in 0 until node.childCount) {
-            captureOfferDetails(node.getChild(i))
+            val child = node.getChild(i) ?: continue
+            getAllTextNodes(child, list)
         }
     }
 
-    private fun resetBins() {
-        fare = "0.0"; surge = "0.0"; pTime = "0"; pDist = "0.0"; tTime = "0"; tDist = "0.0"; rating = ""; rideType = "Uber"
+    private fun showOverlay(fare: Double, surge: Double, isRadar: Boolean) {
+        val intent = Intent("org.ride2ride.ride2ridedispatch.SHOW_OVERLAY").apply {
+            putExtra("fare", fare)
+            putExtra("surge", surge)
+            putExtra("is_radar", isRadar)
+            setPackage(packageName)
+        }
+        sendBroadcast(intent)
     }
 
     override fun onInterrupt() {}

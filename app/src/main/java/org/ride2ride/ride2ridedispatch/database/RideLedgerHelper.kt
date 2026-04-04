@@ -4,13 +4,16 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.util.Log
+import org.ride2ride.ride2ridedispatch.utils.FileLogger
 
 class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
+    private val appContext = context
+
     companion object {
         private const val DATABASE_NAME = "Ride2RideLedger.db"
-        private const val DATABASE_VERSION = 1
+        // Bumped version to 2 to trigger the schema update for numeric types
+        private const val DATABASE_VERSION = 2
         private const val TABLE_NAME = "trips"
 
         // Column Names
@@ -23,33 +26,52 @@ class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NA
     }
 
     override fun onCreate(db: SQLiteDatabase?) {
+        // Changed columns from TEXT to REAL for math operations later
         val createTable = ("CREATE TABLE $TABLE_NAME (" +
                 "$COL_ID INTEGER PRIMARY KEY AUTOINCREMENT, " +
-                "$COL_FARE TEXT, " +
-                "$COL_TIME TEXT, " +
-                "$COL_DISTANCE TEXT, " +
-                "$COL_RATING TEXT, " +
+                "$COL_FARE REAL, " +
+                "$COL_TIME REAL, " +
+                "$COL_DISTANCE REAL, " +
+                "$COL_RATING REAL, " +
                 "$COL_TIMESTAMP DATETIME DEFAULT CURRENT_TIMESTAMP)")
         db?.execSQL(createTable)
-        Log.d("R2R_Database", "Ledger Table Created.")
+        FileLogger.log(appContext, "DATABASE", "Ledger Table Created (v$DATABASE_VERSION).")
     }
 
     override fun onUpgrade(db: SQLiteDatabase?, oldVersion: Int, newVersion: Int) {
+        // If we upgrade, we drop and recreate for simplicity in this dev stage
         db?.execSQL("DROP TABLE IF EXISTS $TABLE_NAME")
         onCreate(db)
+        FileLogger.log(appContext, "DATABASE", "Ledger Upgraded from $oldVersion to $newVersion.")
     }
 
-    // Function to save the "Scouted" data
-    fun saveTrip(fare: String, time: String, distance: String, rating: String): Long {
+    /**
+     * Updated to accept Doubles and Ints to match the data coming from Scout/BlackBox.
+     * This prevents you from having to convert everything to Strings before saving.
+     */
+    fun saveTrip(fare: Double, time: Double, distance: Double, rating: Double): Long {
         val db = this.writableDatabase
-        val values = ContentValues().apply {
-            put(COL_FARE, fare)
-            put(COL_TIME, time)
-            put(COL_DISTANCE, distance)
-            put(COL_RATING, rating)
+        val success: Long
+        try {
+            val values = ContentValues().apply {
+                put(COL_FARE, fare)
+                put(COL_TIME, time)
+                put(COL_DISTANCE, distance)
+                put(COL_RATING, rating)
+            }
+            success = db.insert(TABLE_NAME, null, values)
+
+            if (success != -1L) {
+                FileLogger.log(appContext, "DATABASE", "SUCCESS: Trip saved locally. ID: $success, Fare: $$fare")
+            } else {
+                FileLogger.log(appContext, "DATABASE", "FAILED: Could not insert trip into SQLite.")
+            }
+        } catch (e: Exception) {
+            FileLogger.log(appContext, "DATABASE", "FATAL: ${e.message}")
+            return -1L
+        } finally {
+            db.close()
         }
-        val success = db.insert(TABLE_NAME, null, values)
-        db.close()
         return success
     }
 }
