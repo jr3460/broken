@@ -1,179 +1,146 @@
-package org.ride2ride.ride2ridedispatch
+package org.ride2ride.dispatch
 
-import android.Manifest
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.provider.Settings
-import android.widget.Toast
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.font.FontWeight
-import androidx.core.content.ContextCompat
-import org.ride2ride.ride2ridedispatch.services.BlackBoxService
-import org.ride2ride.ride2ridedispatch.services.CompletedOverlayService
-import org.ride2ride.ride2ridedispatch.ui.theme.Ride2RideDispatchTheme
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.content.Context
+import android.graphics.*
+import android.util.Log
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.*
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.*
 
-class MainActivity : ComponentActivity() {
+class ScoutService : AccessibilityService() {
 
-    // Launcher for Notification Permission (Android 13+)
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted: Boolean ->
-        if (!isGranted) {
-            Toast.makeText(this, "Notifications required for background services.", Toast.LENGTH_LONG).show()
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private var isProcessing = false
+    private val serviceScope = CoroutineScope(Dispatchers.Default + Job())
+    private val TAG = "R2R_SCOUT"
+    private var lastScanTime = 0L
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val now = System.currentTimeMillis()
+        // 1000ms "Breathe" delay to prevent race conditions with Uber
+        if (!isProcessing && (now - lastScanTime > 1000)) {
+            captureScreen()
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        checkNotificationPermission()
+    private fun captureScreen() {
+        isProcessing = true
+        lastScanTime = System.currentTimeMillis()
 
-        setContent {
-            Ride2RideDispatchTheme {
-                // State tracking for UI feedback
-                var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(this@MainActivity)) }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val bitmap = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                    if (bitmap != null) {
+                        // Copy to a software bitmap so we can manipulate it (Grayscale/Scale)
+                        processBitmap(bitmap.copy(Bitmap.Config.ARGB_8888, true))
+                    }
+                    result.hardwareBuffer.close()
+                }
+                override fun onFailure(errorCode: Int) {
+                    isProcessing = false
+                }
+            })
+        }
+    }
 
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    DispatchDashboard(
-                        modifier = Modifier.padding(innerPadding),
-                        hasOverlay = hasOverlayPermission,
-                        onOpenSettings = { openAccessibilitySettings() },
-                        onOpenOverlaySettings = {
-                            openOverlaySettings()
-                            // Refresh state when they return
-                            hasOverlayPermission = Settings.canDrawOverlays(this@MainActivity)
-                        },
-                        onStopAll = { stopAllServices() }
-                    )
+    private fun processBitmap(raw: Bitmap) {
+        serviceScope.launch {
+            // Optimization: Scale down 50% and convert to Grayscale for 4x faster OCR
+            val width = raw.width / 2
+            val height = raw.height / 2
+            val optimized = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(optimized)
+            val paint = Paint().apply {
+                colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+            }
+            canvas.drawBitmap(Bitmap.createScaledBitmap(raw, width, height, true), 0f, 0f, paint)
+            raw.recycle() // Clean up raw capture immediately
+
+            val image = InputImage.fromBitmap(optimized, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    analyzeText(visionText.textBlocks)
+                    optimized.recycle()
+                    isProcessing = false
+                }
+                .addOnFailureListener {
+                    optimized.recycle()
+                    isProcessing = false
+                }
+        }
+    }
+
+    private fun analyzeText(blocks: List<com.google.mlkit.vision.text.TextBlock>) {
+        val prefs = getSharedPreferences("Ride2RideConfig", Context.MODE_PRIVATE)
+        val primaries = prefs.getString("primary_anchors", "UberX, Comfort")?.split(",")?.map { it.trim() } ?: listOf()
+        val secondaries = prefs.getString("secondary_anchors", "Exclusive, Reservation")?.split(",")?.map { it.trim() } ?: listOf()
+        val bottoms = prefs.getString("bottom_anchors", "Accept, Match, Start")?.split(",")?.map { it.trim() } ?: listOf()
+        val cpm = prefs.getFloat("cost_per_mile", 0.65f)
+        val target = prefs.getFloat("min_rate_goal", 1.50f)
+
+        var tY = -1f; var bY = -1f; var pF = false; var sF = false; var type = ""
+
+        // Double-Anchor identification
+        for (block in blocks) {
+            val text = block.text
+            val y = block.boundingBox?.top?.toFloat() ?: 0f
+
+            primaries.forEach { if (text.contains(it, true)) { pF = true; type = it; tY = y } }
+            secondaries.forEach { if (text.contains(it, true)) sF = true }
+            bottoms.forEach { if (text.contains(it, true)) bY = block.boundingBox?.bottom?.toFloat() ?: 0f }
+        }
+
+        // Logic Lock: Only scrape if we have an active offer card (Type + Descriptor + Button)
+        if (pF && sF && bY != -1f && tY < bY) {
+            var pay = 0.0; var miles = 0.0
+            for (b in blocks) {
+                val y = b.boundingBox?.top?.toFloat() ?: 0f
+                if (y in tY..bY) {
+                    if (b.text.contains("$")) pay = b.text.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    if (b.text.contains("mi")) miles = b.text.substringBefore("mi").replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                }
+            }
+
+            if (pay > 0 && miles > 0) {
+                val rate = pay / miles
+                val net = pay - (miles * cpm)
+
+                logTrip(type, pay, miles, rate, net)
+
+                if (rate >= target) {
+                    // Update BlackBox UI (Amber Overlay logic goes here)
+                    Log.i(TAG, "OFFER MATCH: $$pay | Net Profit: $${String.format("%.2f", net)}")
                 }
             }
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // Ensure the UI refreshes if permissions were granted while in Settings
-        setContent {
-            Ride2RideDispatchTheme {
-                val hasOverlayPermission = Settings.canDrawOverlays(this)
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    DispatchDashboard(
-                        modifier = Modifier.padding(innerPadding),
-                        hasOverlay = hasOverlayPermission,
-                        onOpenSettings = { openAccessibilitySettings() },
-                        onOpenOverlaySettings = { openOverlaySettings() },
-                        onStopAll = { stopAllServices() }
-                    )
-                }
-            }
+    private fun logTrip(type: String, pay: Double, miles: Double, rate: Double, net: Double) {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val entry = "[$timestamp] $type | $$pay | $miles mi | Rate: $${String.format("%.2f", rate)}/mi | Net: $${String.format("%.2f", net)}\n"
+
+        try {
+            val logFile = File(getExternalFilesDir(null), "ride2ride_dispatch.log")
+            FileOutputStream(logFile, true).use { it.write(entry.toByteArray()) }
+        } catch (e: Exception) {
+            Log.e(TAG, "Log write failed: ${e.message}")
         }
     }
 
-    private fun checkNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED) {
-                requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
+    override fun onInterrupt() {}
 
-    private fun openAccessibilitySettings() {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-        startActivity(intent)
-    }
-
-    private fun openOverlaySettings() {
-        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-        startActivity(intent)
-    }
-
-    private fun stopAllServices() {
-        // 1. Stop the foreground services we control
-        stopService(Intent(this, BlackBoxService::class.java))
-        stopService(Intent(this, CompletedOverlayService::class.java))
-
-        // 2. Send a "Kill Switch" broadcast to the Scout Service
-        // This tells the Scout to stop parsing/logging even if Accessibility is still "ON"
-        val stopScoutIntent = Intent("org.ride2ride.ride2ridedispatch.STOP_SCOUT")
-        sendBroadcast(stopScoutIntent)
-
-        Toast.makeText(this, "All Systems Idle. Opening Settings...", Toast.LENGTH_SHORT).show()
-
-        // 3. Open settings so you can manually toggle the Accessibility Switch off
-        openAccessibilitySettings()
-    }
-}
-
-@Composable
-fun DispatchDashboard(
-    modifier: Modifier = Modifier,
-    hasOverlay: Boolean,
-    onOpenSettings: () -> Unit,
-    onOpenOverlaySettings: () -> Unit,
-    onStopAll: () -> Unit
-) {
-    Column(
-        modifier = modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = "Ride2Ride Dispatch",
-            fontSize = 28.sp,
-            fontWeight = FontWeight.W900,
-            color = Color(0xFFFFBF00),
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-        Text(
-            text = "SYSTEM STATUS: ACTIVE",
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            color = Color.Green,
-            modifier = Modifier.padding(bottom = 40.dp)
-        )
-
-        Button(
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth().height(60.dp).padding(vertical = 4.dp)
-        ) {
-            Text("1. ENABLE SCOUT")
-        }
-
-        Button(
-            onClick = onOpenOverlaySettings,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (hasOverlay) Color(0xFF006600) else Color(0xFF444444)
-            ),
-            modifier = Modifier.fillMaxWidth().height(60.dp).padding(vertical = 4.dp)
-        ) {
-            Text(if (hasOverlay) "2. BLACK BOX READY" else "2. ENABLE BLACK BOX")
-        }
-
-        Spacer(modifier = Modifier.height(40.dp))
-
-        // Master Kill Switch
-        Button(
-            onClick = onStopAll,
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000)),
-            modifier = Modifier.fillMaxWidth().height(120.dp),
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
-        ) {
-            Text("STOP ALL SERVICES", color = Color.White, fontWeight = FontWeight.W900, fontSize = 20.sp)
-        }
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
     }
 }

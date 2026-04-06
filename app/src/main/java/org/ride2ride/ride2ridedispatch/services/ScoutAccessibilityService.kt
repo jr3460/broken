@@ -1,100 +1,136 @@
 package org.ride2ride.ride2ridedispatch.services
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.content.Context
+import android.graphics.*
+import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
-import android.content.Intent
-import org.ride2ride.ride2ridedispatch.utils.FileLogger
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.*
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.*
 
 class ScoutAccessibilityService : AccessibilityService() {
 
-    private var lastProcessedTime: Long = 0
-    private val DEBOUNCE_DELAY = 500L // Ignore events faster than 500ms
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private var isProcessing = false
+    private val serviceScope = CoroutineScope(Dispatchers.Default + Job())
+    private val TAG = "R2R_SCOUT"
+    private var lastScanTime = 0L
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        val currentTime = System.currentTimeMillis()
-        if (currentTime - lastProcessedTime < DEBOUNCE_DELAY) return
-
-        val rootNode = rootInActiveWindow ?: return
-
-        val triggerKeywords = listOf("UberX", "Premier", "XL", "Uber Pet", "Comfort", "Accept", "Match", "Matched to trip")
-        val foundTrigger = triggerKeywords.find { findNodeByText(rootNode, it) != null }
-
-        if (foundTrigger == null) return
-
-        val allText = mutableListOf<String>()
-        getAllTextNodes(rootNode, allText)
-
-        // Modified Logic: Still log map noise, but we will allow the overlay to trigger
-        // if a high-confidence keyword like "UberX" is found to ensure the app stays "awake".
-        val hasTripData = allText.any { it.contains("min", ignoreCase = true) || it.contains("mi", ignoreCase = true) }
-
-        if (!hasTripData && foundTrigger != "UberX" && foundTrigger != "Match") {
-            FileLogger.log(this, "SCOUT", "Ignored potential noise: $foundTrigger (No min/mi metrics).")
-            return
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val now = System.currentTimeMillis()
+        if (!isProcessing && (now - lastScanTime > 1000)) {
+            captureScreen()
         }
-
-        lastProcessedTime = currentTime
-        val isRadar = findNodeByText(rootNode, "Match") != null && findNodeByText(rootNode, "Matched to trip") == null
-
-        FileLogger.log(this, "SCOUT", "SUCCESS: Detected $foundTrigger. Mode: ${if(isRadar) "RADAR" else "ASSIGNMENT"}")
-
-        parseUberOffer(allText, isRadar)
     }
 
-    private fun parseUberOffer(textList: List<String>, isRadar: Boolean) {
-        try {
-            // Filter 1: Regex to ensure the string looks like a fare and contains a $
-            // Filter 2: Cap values at $500 to prevent IDs/Phone numbers from becoming $406,045 offers
-            val dollarValues = textList.filter { it.contains("$") }
-                .mapNotNull { it.replace(Regex("[^0-9.]"), "").toDoubleOrNull() }
-                .filter { it in 1.0..500.0 }
+    private fun captureScreen() {
+        isProcessing = true
+        lastScanTime = System.currentTimeMillis()
 
-            val fare = dollarValues.maxOrNull() ?: 0.0
-            val surgeLine = textList.find { it.contains("Surge", ignoreCase = true) }
-            val surge = surgeLine?.replace(Regex("[^0-9.]"), "")?.toDoubleOrNull() ?: 0.0
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val hardwareBuffer = result.hardwareBuffer
+                    val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, result.colorSpace)
+                    if (bitmap != null) {
+                        processBitmap(bitmap.copy(Bitmap.Config.ARGB_8888, true))
+                    }
+                    hardwareBuffer.close()
+                }
+                override fun onFailure(errorCode: Int) {
+                    isProcessing = false
+                }
+            })
+        }
+    }
 
-            if (fare == 0.0) {
-                FileLogger.log(this, "SCOUT", "Offer Detected but Fare Parsed as $0.0 (Possible screen lag). Showing overlay anyway.")
-            } else {
-                FileLogger.log(this, "SCOUT", "Offer Parsed -> Total: $$fare, Surge: $$surge")
+    private fun processBitmap(raw: Bitmap) {
+        serviceScope.launch {
+            val width = raw.width / 2
+            val height = raw.height / 2
+            val optimized = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(optimized)
+            val paint = Paint().apply {
+                colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+            }
+            canvas.drawBitmap(Bitmap.createScaledBitmap(raw, width, height, true), 0f, 0f, paint)
+            raw.recycle()
+
+            val image = InputImage.fromBitmap(optimized, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    analyzeText(visionText.textBlocks)
+                    optimized.recycle()
+                    isProcessing = false
+                }
+                .addOnFailureListener {
+                    optimized.recycle()
+                    isProcessing = false
+                }
+        }
+    }
+
+    private fun analyzeText(blocks: List<Text.TextBlock>) {
+        val prefs = getSharedPreferences("Ride2RideConfig", Context.MODE_PRIVATE)
+        val primaries = prefs.getString("primary_anchors", "UberX, Comfort")?.split(",")?.map { it.trim() } ?: listOf()
+        val secondaries = prefs.getString("secondary_anchors", "Exclusive, Reservation")?.split(",")?.map { it.trim() } ?: listOf()
+        val bottoms = prefs.getString("bottom_anchors", "Accept, Match, Start")?.split(",")?.map { it.trim() } ?: listOf()
+        val cpm = prefs.getFloat("cost_per_mile", 0.65f)
+        val target = prefs.getFloat("min_rate_goal", 1.50f)
+
+        var tY = -1f; var bY = -1f; var pF = false; var sF = false; var type = ""
+
+        for (block in blocks) {
+            val text = block.text
+            val y = block.boundingBox?.top?.toFloat() ?: 0f
+
+            primaries.forEach { if (text.contains(it, true)) { pF = true; type = it; tY = y } }
+            secondaries.forEach { if (text.contains(it, true)) sF = true }
+            bottoms.forEach { if (text.contains(it, true)) bY = block.boundingBox?.bottom?.toFloat() ?: 0f }
+        }
+
+        if (pF && sF && bY != -1f && tY < bY) {
+            var pay = 0.0; var miles = 0.0
+            for (b in blocks) {
+                val y = b.boundingBox?.top?.toFloat() ?: 0f
+                if (y in tY..bY) {
+                    if (b.text.contains("$")) pay = b.text.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    if (b.text.contains("mi")) miles = b.text.substringBefore("mi").replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                }
             }
 
-            // Always trigger the broadcast if we made it this far, even if fare is 0.0
-            showOverlay(fare, surge, isRadar)
+            if (pay > 0 && miles > 0) {
+                val rate = pay / miles
+                val net = pay - (miles * cpm)
+                logTrip(type, pay, miles, rate, net)
+            }
+        }
+    }
 
+    private fun logTrip(type: String, pay: Double, miles: Double, rate: Double, net: Double) {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val entry = "[$timestamp] $type | $$pay | $miles mi | Rate: $${String.format("%.2f", rate)} | Net: $${String.format("%.2f", net)}\n"
+        try {
+            val logFile = File(getExternalFilesDir(null), "ride2ride_dispatch.log")
+            FileOutputStream(logFile, true).use { it.write(entry.toByteArray()) }
         } catch (e: Exception) {
-            FileLogger.log(this, "SCOUT", "Parse Error: ${e.message}")
+            Log.e(TAG, "Log failed: ${e.message}")
         }
-    }
-
-    private fun findNodeByText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
-        if (node.text?.toString()?.contains(text, ignoreCase = true) == true) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val result = findNodeByText(child, text)
-            if (result != null) return result
-        }
-        return null
-    }
-
-    private fun getAllTextNodes(node: AccessibilityNodeInfo, list: MutableList<String>) {
-        if (node.text != null) list.add(node.text.toString())
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            getAllTextNodes(child, list)
-        }
-    }
-
-    private fun showOverlay(fare: Double, surge: Double, isRadar: Boolean) {
-        val intent = Intent("org.ride2ride.ride2ridedispatch.SHOW_OVERLAY").apply {
-            putExtra("fare", fare)
-            putExtra("surge", surge)
-            putExtra("is_radar", isRadar)
-            setPackage(packageName)
-        }
-        sendBroadcast(intent)
     }
 
     override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
+    }
 }
