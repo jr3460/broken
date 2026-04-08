@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Base64
 import org.json.JSONObject
+import org.ride2ride.ride2ridedispatch.database.RideLedgerHelper
 import org.ride2ride.ride2ridedispatch.utils.FileLogger
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -15,16 +16,22 @@ class CompletedOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun syncDataToDrupal(fare: Double, surge: Double) {
-        // Sanity Check: Don't pollute the Drupal ledger with $0.0 entries from map noise
+    private fun syncData(fare: Double, surge: Double, distance: Double) {
+        // Sanity Check: Don't pollute the local ledger or Drupal with $0.0 entries
         if (fare <= 0.0) {
-            FileLogger.log(this, "SYNC", "ABORTED: Fare is $0.0. Not syncing to ledger.")
+            FileLogger.log(this, "SYNC", "ABORTED: Fare is $0.0. Not syncing.")
             stopSelf()
             return
         }
 
         Thread {
             try {
+                // 1. Save Locally to SQLite
+                val dbHelper = RideLedgerHelper(this)
+                // Passing 0.0 for time and rating until we extract them from the screen
+                dbHelper.saveTrip(fare, 0.0, distance, 0.0)
+
+                // 2. Sync to Drupal
                 val url = URL("https://ride2ride.org/api/dispatch/receive")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
@@ -68,11 +75,10 @@ class CompletedOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val fare = intent?.getDoubleExtra("fare", 0.0) ?: 0.0
         val surge = intent?.getDoubleExtra("surge", 0.0) ?: 0.0
+        val distance = intent?.getDoubleExtra("distance", 0.0) ?: 0.0
 
-        syncDataToDrupal(fare, surge)
+        syncData(fare, surge, distance)
 
-        // START_NOT_STICKY is correct here; we don't want the OS
-        // to recreate the sync service if it's killed.
         return START_NOT_STICKY
     }
 }

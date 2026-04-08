@@ -2,6 +2,7 @@ package org.ride2ride.ride2ridedispatch.services
 
 import android.app.*
 import android.content.*
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
@@ -21,17 +22,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import org.ride2ride.ride2ridedispatch.utils.ConfigurationManager
 import org.ride2ride.ride2ridedispatch.utils.FileLogger
 import java.util.Locale
 
 class BlackBoxService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var configManager: ConfigurationManager
     private var composeView: ComposeView? = null
 
-    // Using specialized Double states for better performance
     private val fareState = mutableDoubleStateOf(0.0)
     private val surgeState = mutableDoubleStateOf(0.0)
+    private val distanceState = mutableDoubleStateOf(0.0)
+    private val timeState = mutableDoubleStateOf(0.0)
+    private val rideTypeState = mutableStateOf("Uber")
+    private val starRatingState = mutableStateOf("N/A")
     private val isRadarState = mutableStateOf(false)
     private val isMinimized = mutableStateOf(false)
 
@@ -39,6 +45,10 @@ class BlackBoxService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             fareState.doubleValue = intent?.getDoubleExtra("fare", 0.0) ?: 0.0
             surgeState.doubleValue = intent?.getDoubleExtra("surge", 0.0) ?: 0.0
+            distanceState.doubleValue = intent?.getDoubleExtra("distance", 0.0) ?: 0.0
+            timeState.doubleValue = intent?.getDoubleExtra("time", 0.0) ?: 0.0
+            rideTypeState.value = intent?.getStringExtra("ride_type") ?: "Uber"
+            starRatingState.value = intent?.getStringExtra("star_rating") ?: "N/A"
             isRadarState.value = intent?.getBooleanExtra("is_radar", false) ?: false
             isMinimized.value = false
             showOverlay()
@@ -48,85 +58,109 @@ class BlackBoxService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        configManager = ConfigurationManager(this)
         startForegroundService()
         registerReceiver(overlayReceiver, IntentFilter("org.ride2ride.ride2ridedispatch.SHOW_OVERLAY"), RECEIVER_EXPORTED)
-        FileLogger.log(this, "BLACKBOX", "Service Active.")
     }
 
     private fun startForegroundService() {
         val channelId = "dispatch_service"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "Dispatch Active", NotificationManager.IMPORTANCE_LOW)
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(channelId, "Dispatch Active", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Ride2Ride Dispatch Active")
+            .setContentTitle("Ride2Ride Active")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
-        startForeground(1, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, notification)
+        }
     }
 
     private fun showOverlay() {
         if (composeView != null && composeView!!.isAttachedToWindow) return
+        val currentConfig = configManager.loadConfig()
 
         composeView = ComposeView(this).apply {
             setContent {
                 val fare by fareState
                 val surge by surgeState
+                val distance by distanceState
+                val time by timeState
+                val rideType by rideTypeState
+                val starRating by starRatingState
                 val minimized by isMinimized
+
+                val trueFare = fare - surge
+                val perMilePay = if (distance > 0) trueFare / distance else 0.0
+                val perHourPay = if (time > 0) (trueFare / time) * 60.0 else 0.0
+
+                val displayColor = when {
+                    perMilePay >= currentConfig.minGoalPerMile -> Color(0xFF00FF00)
+                    perMilePay >= currentConfig.costPerMile -> Color(0xFFFFBF00)
+                    else -> Color(0xFFFF0000)
+                }
+
+                val boxBackground = Color.Black.copy(alpha = 0.4f)
 
                 if (!minimized) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 40.dp)
-                            .clickable {
-                                if (isRadarState.value) {
-                                    removeOverlay()
-                                } else {
-                                    isMinimized.value = true
-                                }
-                            }
+                            .clickable { if (isRadarState.value) removeOverlay() else isMinimized.value = true }
                     ) {
                         Column(
                             modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.95f), RoundedCornerShape(12.dp))
-                                .padding(16.dp),
+                                .background(boxBackground, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            // Fixed: Explicit Locale.US to satisfy Lint warning
-                            val fareText = if (fare == 0.0) "FETCHING&#8230;" else "$${String.format(Locale.US, "%.2f", fare)}"
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(rideType.uppercase(), fontSize = 11.sp, color = Color.White)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("★ $starRating", fontSize = 11.sp, color = Color.Yellow)
+                            }
+
                             Text(
-                                text = if (isRadarState.value) "RADAR: $fareText" else "OFFER: $fareText",
-                                fontSize = 28.sp,
-                                fontWeight = FontWeight.W900,
-                                color = Color(0xFFFFBF00)
+                                text = "$${String.format(Locale.US, "%.2f", perMilePay)}/mi",
+                                fontSize = 32.sp,
+                                fontWeight = FontWeight.Black,
+                                color = displayColor
                             )
-                            Text("Tap to minimize", fontSize = 12.sp, color = Color.Gray)
+
+                            Text(
+                                text = "$${String.format(Locale.US, "%.2f", perHourPay)}/hr",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = displayColor
+                            )
+
+                            // Fixed Warning: Removed redundant curly braces
+                            Text(
+                                text = "$distance mi | ${time.toInt()} min",
+                                fontSize = 13.sp,
+                                color = Color.LightGray
+                            )
                         }
                     }
                 } else {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(55.dp)
-                            .background(Color.Black.copy(alpha = 0.95f))
+                            .height(50.dp)
+                            .background(boxBackground)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Active: $${String.format(Locale.US, "%.2f", fare)}", color = Color(0xFFFFBF00), fontWeight = FontWeight.Bold)
-                        Row {
-                            Button(
-                                onClick = { syncAndClose(fare, surge) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF008800))
-                            ) { Text("DONE") }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Button(
-                                onClick = { removeOverlay() },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000))
-                            ) { Text("X") }
-                        }
+                        Text("$rideType: $${String.format(Locale.US, "%.2f", perMilePay)}/mi", color = displayColor, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { removeOverlay() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000))
+                        ) { Text("X") }
                     }
                 }
             }
@@ -146,17 +180,8 @@ class BlackBoxService : Service() {
         try {
             windowManager.addView(composeView, params)
         } catch (e: Exception) {
-            FileLogger.log(this, "BLACKBOX", "Add View Error: ${e.message}")
+            FileLogger.log(this, "BLACKBOX", "View Error: ${e.message}")
         }
-    }
-
-    private fun syncAndClose(fare: Double, surge: Double) {
-        val intent = Intent(this, CompletedOverlayService::class.java).apply {
-            putExtra("fare", fare)
-            putExtra("surge", surge)
-        }
-        startService(intent)
-        removeOverlay()
     }
 
     private fun removeOverlay() {
