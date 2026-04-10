@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Ride2Ride Dispatch</string>
+    <string name="accessibility_service_description">Ride2Ride Scout Service: Monitors Uber Driver for trip opportunities and logs financial data for RT7 TITAN optimization.</string>
     <string name="service_description">Ride2Ride Scout Service: Monitors Uber Driver for trip opportunities and logs financial data for RT7 TITAN optimization.</string>
 
     <string name="label_offer">OFFER</string>

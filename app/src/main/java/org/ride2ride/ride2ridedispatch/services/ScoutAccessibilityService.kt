@@ -1,100 +1,111 @@
 package org.ride2ride.ride2ridedispatch.services
 
 import android.accessibilityservice.AccessibilityService
-import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.util.Log
+import android.view.Display
+import org.ride2ride.ride2ridedispatch.logic.ProcessorOCR
+import org.ride2ride.ride2ridedispatch.ui.BlackBoxOverlay
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 class ScoutAccessibilityService : AccessibilityService() {
 
+    private val tag = "ScoutService"
+    private lateinit var ocrProcessor: ProcessorOCR
+    private lateinit var overlay: BlackBoxOverlay
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+    private var lastScanTime = 0L
+    private val scanCooldown = 1500L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        Log.d(tag, "Ride2Ride Dispatch Service Connected")
+        ocrProcessor = ProcessorOCR()
+        overlay = BlackBoxOverlay(this)
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        // Redundant Context. qualifier removed
+        val prefs = getSharedPreferences("Ride2Ride_Prefs", MODE_PRIVATE)
+
+        // 1. Check Master Safety Switch from Dashboard
+        val isMonitoring = prefs.getBoolean("isMonitoring", false)
+        if (!isMonitoring) {
+            overlay.hide()
+            return
+        }
+
+        val currentTime = System.currentTimeMillis()
+        if (currentTime - lastScanTime < scanCooldown) return
+
         val rootNode = rootInActiveWindow ?: return
+        val screenText = iterateNodes(rootNode)
 
-        // Trigger scraping if we see the confirmation buttons
-        if (findNodeByText(rootNode, "Accept") || findNodeByText(rootNode, "Match")) {
-            scrapeUberOffer(rootNode)
+        // 2. Pull Dynamic Anchors from UI
+        val topAnchor1 = prefs.getString("top_anchor_1", "") ?: ""
+        val topAnchor2 = prefs.getString("top_anchor_2", "") ?: ""
+        val bottomAnchor = prefs.getString("bottom_anchor", "") ?: ""
+
+        // 3. Trigger OCR ONLY if a configured Top Anchor is visible on screen
+        val hasTop1 = topAnchor1.isNotBlank() && screenText.contains(topAnchor1, ignoreCase = true)
+        val hasTop2 = topAnchor2.isNotBlank() && screenText.contains(topAnchor2, ignoreCase = true)
+
+        if (hasTop1 || hasTop2) {
+            lastScanTime = currentTime
+            performVisualCapture(topAnchor1, topAnchor2, bottomAnchor)
+        } else {
+            // No offer on screen, keep the dashboard clean
+            overlay.hide()
         }
     }
 
-    private fun scrapeUberOffer(rootNode: AccessibilityNodeInfo) {
-        val allText = mutableListOf<String>()
-        extractAllText(rootNode, allText)
-
-        var fare = 0.0
-        var surge = 0.0
-        var totalDistance = 0.0
-        var totalMinutes = 0.0
-        var rideType = "Uber"
-        var starRating = "N/A"
-
-        // Regex patterns for Uber's specific formatting
-        val fareRegex = "\\$(\\d+\\.\\d{2})".toRegex()
-        val surgeRegex = "\\+\\$(\\d+\\.\\d{2})".toRegex()
-        val distRegex = "\\(([\\d.]+)\\s*mi\\)".toRegex()
-        val starRegex = "(\\d\\.\\d{2})".toRegex()
-
-        allText.forEach { text ->
-            fareRegex.find(text)?.let { fare = it.groupValues[1].toDouble() }
-
-            if (text.contains("+$")) {
-                surgeRegex.find(text)?.let { surge = it.groupValues[1].toDouble() }
-            }
-
-            distRegex.findAll(text).forEach { match ->
-                totalDistance += match.groupValues[1].toDouble()
-            }
-
-            // Refined Time Parser (Handles "min", "mins", "hour")
-            if (text.contains("min", ignoreCase = true) || text.contains("hour", ignoreCase = true)) {
-                totalMinutes += parseTimeToMinutes(text)
-            }
-
-            if (text.length <= 5 && starRegex.matches(text)) {
-                starRating = text
-            }
-
-            val types = listOf("Comfort", "Business Comfort", "UberX", "UberXL", "Premier")
-            types.forEach { type ->
-                if (text.contains(type, ignoreCase = true)) rideType = type
-            }
-        }
-
-        val intent = Intent("org.ride2ride.ride2ridedispatch.SHOW_OVERLAY").apply {
-            putExtra("fare", fare)
-            putExtra("surge", surge)
-            putExtra("distance", totalDistance)
-            putExtra("time", totalMinutes)
-            putExtra("ride_type", rideType)
-            putExtra("star_rating", starRating)
-            setPackage(packageName)
-        }
-        sendBroadcast(intent)
-    }
-
-    private fun parseTimeToMinutes(input: String): Double {
-        val hourRegex = "(\\d+)\\s*(?:h|hour)".toRegex(RegexOption.IGNORE_CASE)
-        val minRegex = "(\\d+)\\s*(?:m|min)".toRegex(RegexOption.IGNORE_CASE)
-
-        val hours = hourRegex.find(input)?.groupValues?.get(1)?.toDouble() ?: 0.0
-        val mins = minRegex.find(input)?.groupValues?.get(1)?.toDouble() ?: 0.0
-
-        return (hours * 60.0) + mins
-    }
-
-    private fun extractAllText(node: AccessibilityNodeInfo, textList: MutableList<String>) {
-        node.text?.let { textList.add(it.toString()) }
+    private fun iterateNodes(node: AccessibilityNodeInfo): String {
+        val sb = StringBuilder()
+        if (node.text != null) sb.append(node.text).append(" ")
         for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { extractAllText(it, textList) }
+            val child = node.getChild(i)
+            if (child != null) {
+                sb.append(iterateNodes(child))
+            }
         }
+        return sb.toString()
     }
 
-    private fun findNodeByText(node: AccessibilityNodeInfo, text: String): Boolean {
-        if (node.text?.toString()?.contains(text, ignoreCase = true) == true) return true
-        for (i in 0 until node.childCount) {
-            if (node.getChild(i)?.let { findNodeByText(it, text) } == true) return true
-        }
-        return false
+    private fun performVisualCapture(topAnchor1: String, topAnchor2: String, bottomAnchor: String) {
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(screenshot: ScreenshotResult) {
+                val bitmap = android.graphics.Bitmap.wrapHardwareBuffer(
+                    screenshot.hardwareBuffer,
+                    screenshot.colorSpace
+                ) ?: return
+
+                val image = InputImage.fromBitmap(bitmap, 0)
+                recognizer.process(image)
+                    .addOnSuccessListener { visionText ->
+                        // 4. Pass the anchors into the OCR engine to establish spatial boundaries
+                        val tripData = ocrProcessor.processVisionText(visionText, topAnchor1, topAnchor2, bottomAnchor)
+
+                        // If fare is found, the extraction was successful. Display the BlackBox.
+                        if (tripData.fare > 0) {
+                            overlay.showOverlay(tripData)
+                        }
+                    }
+                    .addOnFailureListener { e ->
+                        Log.e(tag, "OCR Failure: ${e.message}")
+                    }
+            }
+
+            override fun onFailure(errorCode: Int) {
+                Log.e(tag, "Screenshot Failed: $errorCode")
+            }
+        })
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        Log.d(tag, "Service Interrupted")
+    }
 }

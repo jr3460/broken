@@ -4,9 +4,9 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import android.util.Base64
+import android.util.Log
 import org.json.JSONObject
-import org.ride2ride.ride2ridedispatch.database.RideLedgerHelper
-import org.ride2ride.ride2ridedispatch.utils.FileLogger
+import org.ride2ride.ride2ridedispatch.logic.TripData
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -16,37 +16,47 @@ class CompletedOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun syncData(fare: Double, surge: Double, distance: Double) {
-        // Sanity Check: Don't pollute the local ledger or Drupal with $0.0 entries
-        if (fare <= 0.0) {
-            FileLogger.log(this, "SYNC", "ABORTED: Fare is $0.0. Not syncing.")
+    private fun syncData(trip: TripData) {
+        if (trip.fare <= 0.0) {
+            Log.d("SYNC", "ABORTED: Fare is $0.0. Not syncing.")
             stopSelf()
             return
         }
 
         Thread {
             try {
-                // 1. Save Locally to SQLite
-                val dbHelper = RideLedgerHelper(this)
-                // Passing 0.0 for time and rating until we extract them from the screen
-                dbHelper.saveTrip(fare, 0.0, distance, 0.0)
-
-                // 2. Sync to Drupal
+                // 1. Setup Connection to Drupal (ride2ride.org)
                 val url = URL("https://ride2ride.org/api/dispatch/receive")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                conn.connectTimeout = 10000 // 10 second timeout for flaky cell signals
+                conn.readTimeout = 10000
 
-                // Credentials for ride2ride.org API
+                // Set Headers
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                conn.setRequestProperty("User-Agent", "Ride2Ride-Dispatch-Tablet")
+
+                // Auth: jr3460
                 val authString = "jr3460:N4freedom98714#"
                 val encodedAuth = Base64.encodeToString(authString.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
                 conn.setRequestProperty("Authorization", "Basic $encodedAuth")
 
                 conn.doOutput = true
 
+                // 2. Build the Full 12-Point Manifest JSON
                 val jsonPayload = JSONObject().apply {
-                    put("fare", fare)
-                    put("surge", surge)
+                    put("uuid", trip.uuid)
+                    put("ride_type", trip.type)
+                    put("ride_context", trip.context)
+                    put("fare", trip.fare)
+                    put("surge", trip.surge)
+                    put("rating", trip.rating)
+                    put("pickup_time", trip.pTime)
+                    put("pickup_dist", trip.pDist)
+                    put("pickup_loc", trip.pLoc)
+                    put("dropoff_time", trip.dTime)
+                    put("dropoff_dist", trip.dDist)
+                    put("dropoff_loc", trip.dLoc)
                     put("tablet_id", "Oukitel_RT7_Joseph")
                 }
 
@@ -56,28 +66,38 @@ class CompletedOverlayService : Service() {
 
                 val responseCode = conn.responseCode
                 if (responseCode == 200 || responseCode == 201) {
-                    FileLogger.log(this, "SYNC", "SUCCESS: Ride $$fare logged to ride2ride.org")
+                    Log.d("SYNC", "SUCCESS: Ride ${trip.uuid} synced to VPS")
                 } else {
-                    FileLogger.log(this, "SYNC", "FAILED: Server error $responseCode")
+                    Log.e("SYNC", "FAILED: Server responded with $responseCode")
                 }
 
                 conn.disconnect()
 
             } catch (e: Exception) {
-                FileLogger.log(this, "SYNC", "FATAL: ${e.message}")
+                Log.e("SYNC", "FATAL ERROR: ${e.message}")
             } finally {
-                // Ensure the service stops itself once the background thread is done
                 stopSelf()
             }
         }.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val fare = intent?.getDoubleExtra("fare", 0.0) ?: 0.0
-        val surge = intent?.getDoubleExtra("surge", 0.0) ?: 0.0
-        val distance = intent?.getDoubleExtra("distance", 0.0) ?: 0.0
+        // Construct the full TripData object from the intent extras passed by the BlackBox
+        val trip = TripData(
+            type = intent?.getStringExtra("type") ?: "",
+            context = intent?.getStringExtra("context") ?: "",
+            fare = intent?.getDoubleExtra("fare", 0.0) ?: 0.0,
+            surge = intent?.getDoubleExtra("surge", 0.0) ?: 0.0,
+            rating = intent?.getDoubleExtra("rating", 0.0) ?: 0.0,
+            pTime = intent?.getIntExtra("pTime", 0) ?: 0,
+            pDist = intent?.getDoubleExtra("pDist", 0.0) ?: 0.0,
+            pLoc = intent?.getStringExtra("pLoc") ?: "",
+            dTime = intent?.getIntExtra("dTime", 0) ?: 0,
+            dDist = intent?.getDoubleExtra("dDist", 0.0) ?: 0.0,
+            dLoc = intent?.getStringExtra("dLoc") ?: ""
+        )
 
-        syncData(fare, surge, distance)
+        syncData(trip)
 
         return START_NOT_STICKY
     }
