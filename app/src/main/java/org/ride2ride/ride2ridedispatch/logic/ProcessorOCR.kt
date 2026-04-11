@@ -1,6 +1,7 @@
 package org.ride2ride.ride2ridedispatch.logic
 
 import com.google.mlkit.vision.text.Text
+import timber.log.Timber
 
 class ProcessorOCR {
 
@@ -19,6 +20,8 @@ class ProcessorOCR {
         bottomAnchor: String = ""
     ): TripData {
         val blocks = result.textBlocks
+
+        Timber.d("Starting OCR processing. Blocks detected: ${blocks.size}. Anchors: Top1='$topAnchor1', Top2='$topAnchor2', Bottom='$bottomAnchor'")
 
         var type = ""
         var contextTag = ""
@@ -53,6 +56,8 @@ class ProcessorOCR {
             // Ensure the bottom anchor is actually below the start index before limiting
             if (botIndex != -1 && botIndex >= startIndex) endIndex = botIndex + 1
         }
+
+        Timber.d("Scan boundaries established: StartIndex=$startIndex, EndIndex=$endIndex")
 
         // --- Execute OCR Scan strictly within boundaries ---
         for (i in startIndex until endIndex) {
@@ -114,6 +119,8 @@ class ProcessorOCR {
                 }
             }
         }
+
+        Timber.i("Extraction complete. Fare: $$fare, Type: $type, Rating: $rating")
 
         return TripData(
             type = type,

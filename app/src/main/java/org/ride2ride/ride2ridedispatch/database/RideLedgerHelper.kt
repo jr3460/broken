@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.ride2ride.ride2ridedispatch.logic.TripData
+import timber.log.Timber
 
 class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
@@ -47,12 +48,15 @@ class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NA
             )
         """.trimIndent()
         db.execSQL(createTable)
+        Timber.i("Database created: $TABLE_TRIPS table initialized.")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        Timber.w("Database upgrading from version $oldVersion to $newVersion.")
         if (oldVersion < 3) {
             db.execSQL("DROP TABLE IF EXISTS $TABLE_TRIPS")
             onCreate(db)
+            Timber.i("Database upgrade complete: tables recreated.")
         }
     }
 
@@ -72,8 +76,14 @@ class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NA
             put(COL_TYPE, trip.type)
             put(COL_CONTEXT, trip.context)
         }
-        db.insert(TABLE_TRIPS, null, values)
+        val result = db.insert(TABLE_TRIPS, null, values)
         db.close()
+
+        if (result != -1L) {
+            Timber.i("Inserted trip data into ledger. UUID: ${trip.uuid}, Fare: $${trip.fare}")
+        } else {
+            Timber.e("Failed to insert trip data into ledger. UUID: ${trip.uuid}")
+        }
     }
 
     fun getDailyFareTotal(): Double {
@@ -92,6 +102,8 @@ class RideLedgerHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NA
             total = cursor.getDouble(0)
         }
         cursor.close()
+
+        Timber.d("Queried daily fare total: $$total")
         return total
     }
 }

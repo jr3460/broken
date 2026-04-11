@@ -25,6 +25,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import org.ride2ride.ride2ridedispatch.database.RideLedgerHelper
 import org.ride2ride.ride2ridedispatch.logic.TripData
+import timber.log.Timber
 import java.util.Locale
 
 class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedStateRegistryOwner {
@@ -45,7 +46,11 @@ class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedState
     }
 
     fun showOverlay(data: TripData) {
-        if (composeView != null) hide()
+        Timber.d("Preparing to show BlackBox Overlay. Received Trip UUID: ${data.uuid}")
+        if (composeView != null) {
+            Timber.d("Existing overlay found. Hiding before showing new data.")
+            hide()
+        }
 
         // Dynamically fetch threshold rules from the Dashboard
         val prefs = context.getSharedPreferences("Ride2Ride_Prefs", Context.MODE_PRIVATE)
@@ -56,6 +61,8 @@ class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedState
         val totalMinutes = data.pTime + data.dTime
         val pricePerMile = if (totalMiles > 0) data.fare / totalMiles else 0.0
         val pricePerMinute = if (totalMinutes > 0) data.fare / totalMinutes else 0.0
+
+        Timber.i("Calculated Overlay Metrics -> CPM: $${String.format(Locale.US, "%.2f", pricePerMile)}, C/Min: $${String.format(Locale.US, "%.2f", pricePerMinute)}")
 
         val statusColor = when {
             pricePerMile >= greenThreshold -> Color.Green
@@ -73,6 +80,7 @@ class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedState
                         .background(Color.Black)
                         .padding(16.dp)
                         .clickable {
+                            Timber.i("BlackBox Overlay clicked. Saving Trip UUID: ${data.uuid} to ledger.")
                             dbHelper.insertFullTrip(data)
                             hide()
                         },
@@ -123,9 +131,14 @@ class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedState
             y = 150
         }
 
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        windowManager.addView(composeView, params)
+        try {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            windowManager.addView(composeView, params)
+            Timber.d("BlackBox Overlay successfully attached to WindowManager.")
+        } catch (e: Exception) {
+            Timber.e(e, "Fatal error displaying BlackBox Overlay.")
+        }
     }
 
     fun hide() {
@@ -135,6 +148,7 @@ class BlackBoxOverlay(private val context: Context) : LifecycleOwner, SavedState
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
             composeView = null
+            Timber.d("BlackBox Overlay successfully hidden and detached.")
         }
     }
 }

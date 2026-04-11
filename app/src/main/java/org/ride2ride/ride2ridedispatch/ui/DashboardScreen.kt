@@ -35,6 +35,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.ride2ride.ride2ridedispatch.database.RideLedgerHelper
+import timber.log.Timber
 import java.util.Locale
 
 @SuppressLint("BatteryLife")
@@ -47,6 +48,8 @@ fun DashboardScreen() {
     val dbHelper = remember { RideLedgerHelper(context) }
     val mediaProjectionManager = remember { context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager }
 
+    Timber.d("DashboardScreen Composable Initialized")
+
     // --- Permission States ---
     var overlayOk by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var accessibilityOk by remember { mutableStateOf(checkAccessibilityEnabled(context)) }
@@ -58,7 +61,10 @@ fun DashboardScreen() {
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            Timber.i("Screen capture permission granted.")
             screenshotOk = true
+        } else {
+            Timber.w("Screen capture permission denied. Result Code: ${result.resultCode}")
         }
     }
 
@@ -69,6 +75,7 @@ fun DashboardScreen() {
                 overlayOk = Settings.canDrawOverlays(context)
                 accessibilityOk = checkAccessibilityEnabled(context)
                 batteryOk = checkBatteryOptimizations(context)
+                Timber.i("Permissions Re-checked - Overlay: $overlayOk, Access: $accessibilityOk, Battery: $batteryOk")
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -144,6 +151,9 @@ fun DashboardScreen() {
                 if (allPermissionsOk) {
                     isMonitoring = !isMonitoring
                     prefs.edit { putBoolean("isMonitoring", isMonitoring) }
+                    Timber.i("Master Switch Toggled: isMonitoring=$isMonitoring")
+                } else {
+                    Timber.w("Master Switch blocked. Permissions incomplete.")
                 }
             },
             modifier = Modifier
@@ -195,6 +205,7 @@ fun DashboardScreen() {
                         putString("green_threshold", greenThreshold)
                         putString("yellow_threshold", yellowThreshold)
                     }
+                    Timber.i("Configuration Form Saved.")
                 },
                 modifier = Modifier
                     .fillMaxWidth()

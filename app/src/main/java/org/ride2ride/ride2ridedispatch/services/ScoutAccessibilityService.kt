@@ -10,6 +10,10 @@ import org.ride2ride.ride2ridedispatch.ui.BlackBoxOverlay
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class ScoutAccessibilityService : AccessibilityService() {
 
@@ -29,37 +33,42 @@ class ScoutAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // Redundant Context. qualifier removed
-        val prefs = getSharedPreferences("Ride2Ride_Prefs", MODE_PRIVATE)
+        try {
+            val prefs = getSharedPreferences("Ride2Ride_Prefs", MODE_PRIVATE)
 
-        // 1. Check Master Safety Switch from Dashboard
-        val isMonitoring = prefs.getBoolean("isMonitoring", false)
-        if (!isMonitoring) {
-            overlay.hide()
-            return
-        }
+            // 1. Check Master Safety Switch from Dashboard
+            val isMonitoring = prefs.getBoolean("isMonitoring", false)
+            if (!isMonitoring) {
+                overlay.hide()
+                return
+            }
 
-        val currentTime = System.currentTimeMillis()
-        if (currentTime - lastScanTime < scanCooldown) return
+            val currentTime = System.currentTimeMillis()
+            if (currentTime - lastScanTime < scanCooldown) return
 
-        val rootNode = rootInActiveWindow ?: return
-        val screenText = iterateNodes(rootNode)
+            val rootNode = rootInActiveWindow ?: return
+            val screenText = iterateNodes(rootNode)
 
-        // 2. Pull Dynamic Anchors from UI
-        val topAnchor1 = prefs.getString("top_anchor_1", "") ?: ""
-        val topAnchor2 = prefs.getString("top_anchor_2", "") ?: ""
-        val bottomAnchor = prefs.getString("bottom_anchor", "") ?: ""
+            // 2. Pull Dynamic Anchors from UI
+            val topAnchor1 = prefs.getString("top_anchor_1", "") ?: ""
+            val topAnchor2 = prefs.getString("top_anchor_2", "") ?: ""
+            val bottomAnchor = prefs.getString("bottom_anchor", "") ?: ""
 
-        // 3. Trigger OCR ONLY if a configured Top Anchor is visible on screen
-        val hasTop1 = topAnchor1.isNotBlank() && screenText.contains(topAnchor1, ignoreCase = true)
-        val hasTop2 = topAnchor2.isNotBlank() && screenText.contains(topAnchor2, ignoreCase = true)
+            // 3. Trigger OCR ONLY if a configured Top Anchor is visible on screen
+            val hasTop1 = topAnchor1.isNotBlank() && screenText.contains(topAnchor1, ignoreCase = true)
+            val hasTop2 = topAnchor2.isNotBlank() && screenText.contains(topAnchor2, ignoreCase = true)
 
-        if (hasTop1 || hasTop2) {
-            lastScanTime = currentTime
-            performVisualCapture(topAnchor1, topAnchor2, bottomAnchor)
-        } else {
-            // No offer on screen, keep the dashboard clean
-            overlay.hide()
+            if (hasTop1 || hasTop2) {
+                lastScanTime = currentTime
+                performVisualCapture(topAnchor1, topAnchor2, bottomAnchor)
+            } else {
+                // No offer on screen, keep the dashboard clean
+                overlay.hide()
+            }
+        } catch (e: Exception) {
+            Log.e(tag, "Fatal error in onAccessibilityEvent", e)
+            writeErrorToFile(e, "onAccessibilityEvent")
+            try { overlay.hide() } catch (_: Exception) {} // Ensure overlay doesn't get stuck
         }
     }
 
@@ -76,33 +85,59 @@ class ScoutAccessibilityService : AccessibilityService() {
     }
 
     private fun performVisualCapture(topAnchor1: String, topAnchor2: String, bottomAnchor: String) {
-        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-            override fun onSuccess(screenshot: ScreenshotResult) {
-                val bitmap = android.graphics.Bitmap.wrapHardwareBuffer(
-                    screenshot.hardwareBuffer,
-                    screenshot.colorSpace
-                ) ?: return
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    try {
+                        val bitmap = android.graphics.Bitmap.wrapHardwareBuffer(
+                            screenshot.hardwareBuffer,
+                            screenshot.colorSpace
+                        ) ?: return
 
-                val image = InputImage.fromBitmap(bitmap, 0)
-                recognizer.process(image)
-                    .addOnSuccessListener { visionText ->
-                        // 4. Pass the anchors into the OCR engine to establish spatial boundaries
-                        val tripData = ocrProcessor.processVisionText(visionText, topAnchor1, topAnchor2, bottomAnchor)
+                        val image = InputImage.fromBitmap(bitmap, 0)
+                        recognizer.process(image)
+                            .addOnSuccessListener { visionText ->
+                                // 4. Pass the anchors into the OCR engine to establish spatial boundaries
+                                val tripData = ocrProcessor.processVisionText(visionText, topAnchor1, topAnchor2, bottomAnchor)
 
-                        // If fare is found, the extraction was successful. Display the BlackBox.
-                        if (tripData.fare > 0) {
-                            overlay.showOverlay(tripData)
-                        }
+                                // If fare is found, the extraction was successful. Display the BlackBox.
+                                if (tripData.fare > 0) {
+                                    overlay.showOverlay(tripData)
+                                }
+                            }
+                            .addOnFailureListener { e ->
+                                Log.e(tag, "OCR Failure: ${e.message}")
+                                writeErrorToFile(e, "OCR Failure")
+                            }
+                    } catch (e: Exception) {
+                        Log.e(tag, "Fatal error in screenshot onSuccess", e)
+                        writeErrorToFile(e, "performVisualCapture - onSuccess")
                     }
-                    .addOnFailureListener { e ->
-                        Log.e(tag, "OCR Failure: ${e.message}")
-                    }
-            }
+                }
 
-            override fun onFailure(errorCode: Int) {
-                Log.e(tag, "Screenshot Failed: $errorCode")
-            }
-        })
+                override fun onFailure(errorCode: Int) {
+                    Log.e(tag, "Screenshot Failed: $errorCode")
+                    writeErrorToFile(Exception("Screenshot Failed with code: $errorCode"), "performVisualCapture - onFailure")
+                }
+            })
+        } catch (e: Exception) {
+            Log.e(tag, "Fatal error initiating screenshot", e)
+            writeErrorToFile(e, "performVisualCapture")
+        }
+    }
+
+    private fun writeErrorToFile(e: Exception, location: String) {
+        try {
+            val file = File(filesDir, "ScoutService_CrashLog.txt")
+            val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val timestamp = dateFormat.format(Date())
+            val stackTrace = Log.getStackTraceString(e)
+            val logMessage = "\n--- ERROR at $timestamp in $location ---\n$stackTrace\n"
+
+            file.appendText(logMessage)
+        } catch (ioException: Exception) {
+            Log.e(tag, "Failed to write error to file: ${ioException.message}")
+        }
     }
 
     override fun onInterrupt() {

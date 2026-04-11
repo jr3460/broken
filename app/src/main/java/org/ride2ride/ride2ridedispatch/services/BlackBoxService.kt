@@ -23,7 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import org.ride2ride.ride2ridedispatch.utils.ConfigurationManager
-import org.ride2ride.ride2ridedispatch.utils.FileLogger
+import timber.log.Timber
 import java.util.Locale
 
 class BlackBoxService : Service() {
@@ -51,12 +51,15 @@ class BlackBoxService : Service() {
             starRatingState.value = intent?.getStringExtra("star_rating") ?: "N/A"
             isRadarState.value = intent?.getBooleanExtra("is_radar", false) ?: false
             isMinimized.value = false
+
+            Timber.d("Overlay broadcast received. Fare: $${fareState.doubleValue}, Distance: ${distanceState.doubleValue}mi, Radar: ${isRadarState.value}")
             showOverlay()
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        Timber.d("BlackBoxService onCreate initialized.")
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         configManager = ConfigurationManager(this)
         startForegroundService()
@@ -77,10 +80,15 @@ class BlackBoxService : Service() {
         } else {
             startForeground(1, notification)
         }
+        Timber.i("BlackBox foreground service started.")
     }
 
     private fun showOverlay() {
-        if (composeView != null && composeView!!.isAttachedToWindow) return
+        if (composeView != null && composeView!!.isAttachedToWindow) {
+            Timber.d("Overlay already attached, skipping inflate.")
+            return
+        }
+
         val currentConfig = configManager.loadConfig()
 
         composeView = ComposeView(this).apply {
@@ -110,7 +118,15 @@ class BlackBoxService : Service() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 40.dp)
-                            .clickable { if (isRadarState.value) removeOverlay() else isMinimized.value = true }
+                            .clickable {
+                                if (isRadarState.value) {
+                                    Timber.d("Radar overlay clicked. Removing overlay.")
+                                    removeOverlay()
+                                } else {
+                                    Timber.d("Overlay clicked. Minimizing.")
+                                    isMinimized.value = true
+                                }
+                            }
                     ) {
                         Column(
                             modifier = Modifier
@@ -158,7 +174,10 @@ class BlackBoxService : Service() {
                     ) {
                         Text("$rideType: $${String.format(Locale.US, "%.2f", perMilePay)}/mi", color = displayColor, fontWeight = FontWeight.Bold)
                         Button(
-                            onClick = { removeOverlay() },
+                            onClick = {
+                                Timber.d("Minimized overlay close button clicked.")
+                                removeOverlay()
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000))
                         ) { Text("X") }
                     }
@@ -179,20 +198,25 @@ class BlackBoxService : Service() {
 
         try {
             windowManager.addView(composeView, params)
+            Timber.i("BlackBox overlay successfully added to WindowManager.")
         } catch (e: Exception) {
-            FileLogger.log(this, "BLACKBOX", "View Error: ${e.message}")
+            Timber.e(e, "Failed to add BlackBox overlay view to WindowManager.")
         }
     }
 
     private fun removeOverlay() {
         composeView?.let {
-            if (it.isAttachedToWindow) windowManager.removeView(it)
+            if (it.isAttachedToWindow) {
+                windowManager.removeView(it)
+                Timber.d("Overlay view removed from WindowManager.")
+            }
             composeView = null
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        Timber.d("BlackBoxService destroyed.")
         unregisterReceiver(overlayReceiver)
         removeOverlay()
     }

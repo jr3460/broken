@@ -4,9 +4,9 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import android.util.Base64
-import android.util.Log
 import org.json.JSONObject
 import org.ride2ride.ride2ridedispatch.logic.TripData
+import timber.log.Timber
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -18,7 +18,7 @@ class CompletedOverlayService : Service() {
 
     private fun syncData(trip: TripData) {
         if (trip.fare <= 0.0) {
-            Log.d("SYNC", "ABORTED: Fare is $0.0. Not syncing.")
+            Timber.d("SYNC ABORTED: Fare is $0.0. Not syncing.")
             stopSelf()
             return
         }
@@ -66,15 +66,15 @@ class CompletedOverlayService : Service() {
 
                 val responseCode = conn.responseCode
                 if (responseCode == 200 || responseCode == 201) {
-                    Log.d("SYNC", "SUCCESS: Ride ${trip.uuid} synced to VPS")
+                    Timber.i("SYNC SUCCESS: Ride ${trip.uuid} synced to VPS")
                 } else {
-                    Log.e("SYNC", "FAILED: Server responded with $responseCode")
+                    Timber.e("SYNC FAILED: Server responded with $responseCode")
                 }
 
                 conn.disconnect()
 
             } catch (e: Exception) {
-                Log.e("SYNC", "FATAL ERROR: ${e.message}")
+                Timber.e(e, "SYNC FATAL ERROR: ${e.message}")
             } finally {
                 stopSelf()
             }
