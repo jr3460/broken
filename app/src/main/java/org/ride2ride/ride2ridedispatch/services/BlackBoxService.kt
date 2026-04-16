@@ -22,6 +22,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 import org.ride2ride.ride2ridedispatch.utils.ConfigurationManager
 import timber.log.Timber
 import java.util.Locale
@@ -32,14 +38,16 @@ class BlackBoxService : Service() {
     private lateinit var configManager: ConfigurationManager
     private var composeView: ComposeView? = null
 
+    // Coroutine scope for the 15-second timer
+    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+    private var timeoutJob: Job? = null
+
     private val fareState = mutableDoubleStateOf(0.0)
     private val surgeState = mutableDoubleStateOf(0.0)
     private val distanceState = mutableDoubleStateOf(0.0)
     private val timeState = mutableDoubleStateOf(0.0)
     private val rideTypeState = mutableStateOf("Uber")
     private val starRatingState = mutableStateOf("N/A")
-    private val isRadarState = mutableStateOf(false)
-    private val isMinimized = mutableStateOf(false)
 
     private val overlayReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -49,11 +57,17 @@ class BlackBoxService : Service() {
             timeState.doubleValue = intent?.getDoubleExtra("time", 0.0) ?: 0.0
             rideTypeState.value = intent?.getStringExtra("ride_type") ?: "Uber"
             starRatingState.value = intent?.getStringExtra("star_rating") ?: "N/A"
-            isRadarState.value = intent?.getBooleanExtra("is_radar", false) ?: false
-            isMinimized.value = false
 
-            Timber.d("Overlay broadcast received. Fare: $${fareState.doubleValue}, Distance: ${distanceState.doubleValue}mi, Radar: ${isRadarState.value}")
+            Timber.d("Overlay broadcast received. Fare: $${fareState.doubleValue}, Distance: ${distanceState.doubleValue}mi")
             showOverlay()
+
+            // Reset and start the 15-second destruction timer
+            timeoutJob?.cancel()
+            timeoutJob = serviceScope.launch {
+                delay(15000L)
+                Timber.d("15-second timeout reached. Removing Black Box.")
+                removeOverlay()
+            }
         }
     }
 
@@ -99,11 +113,11 @@ class BlackBoxService : Service() {
                 val time by timeState
                 val rideType by rideTypeState
                 val starRating by starRatingState
-                val minimized by isMinimized
 
                 val trueFare = fare - surge
                 val perMilePay = if (distance > 0) trueFare / distance else 0.0
-                val perHourPay = if (time > 0) (trueFare / time) * 60.0 else 0.0
+                val perMinutePay = if (time > 0) trueFare / time else 0.0
+                val perHourPay = perMinutePay * 60.0
 
                 val displayColor = when {
                     perMilePay >= currentConfig.minGoalPerMile -> Color(0xFF00FF00)
@@ -111,75 +125,50 @@ class BlackBoxService : Service() {
                     else -> Color(0xFFFF0000)
                 }
 
+                // Alpha is set to 0.4f here for transparency
                 val boxBackground = Color.Black.copy(alpha = 0.4f)
 
-                if (!minimized) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 40.dp)
-                            .clickable {
-                                if (isRadarState.value) {
-                                    Timber.d("Radar overlay clicked. Removing overlay.")
-                                    removeOverlay()
-                                } else {
-                                    Timber.d("Overlay clicked. Minimizing.")
-                                    isMinimized.value = true
-                                }
-                            }
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .background(boxBackground, RoundedCornerShape(12.dp))
-                                .padding(12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(rideType.uppercase(), fontSize = 11.sp, color = Color.White)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("★ $starRating", fontSize = 11.sp, color = Color.Yellow)
-                            }
-
-                            Text(
-                                text = "$${String.format(Locale.US, "%.2f", perMilePay)}/mi",
-                                fontSize = 32.sp,
-                                fontWeight = FontWeight.Black,
-                                color = displayColor
-                            )
-
-                            Text(
-                                text = "$${String.format(Locale.US, "%.2f", perHourPay)}/hr",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = displayColor
-                            )
-
-                            // Fixed Warning: Removed redundant curly braces
-                            Text(
-                                text = "$distance mi | ${time.toInt()} min",
-                                fontSize = 13.sp,
-                                color = Color.LightGray
-                            )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 40.dp)
+                        .clickable {
+                            // User clicked the box - kill it instantly
+                            Timber.d("Black Box manually clicked. Removing overlay.")
+                            removeOverlay()
                         }
-                    }
-                } else {
-                    Row(
+                ) {
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .background(boxBackground)
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .background(boxBackground, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text("$rideType: $${String.format(Locale.US, "%.2f", perMilePay)}/mi", color = displayColor, fontWeight = FontWeight.Bold)
-                        Button(
-                            onClick = {
-                                Timber.d("Minimized overlay close button clicked.")
-                                removeOverlay()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF880000))
-                        ) { Text("X") }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(rideType.uppercase(), fontSize = 11.sp, color = Color.White)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("★ $starRating", fontSize = 11.sp, color = Color.Yellow)
+                        }
+
+                        Text(
+                            text = "$${String.format(Locale.US, "%.2f", perMilePay)}/mi",
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Black,
+                            color = displayColor
+                        )
+
+                        Text(
+                            text = "$${String.format(Locale.US, "%.2f", perMinutePay)}/min | $${String.format(Locale.US, "%.2f", perHourPay)}/hr",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = displayColor
+                        )
+
+                        Text(
+                            text = "$distance mi | ${time.toInt()} min",
+                            fontSize = 13.sp,
+                            color = Color.LightGray
+                        )
                     }
                 }
             }
@@ -205,6 +194,7 @@ class BlackBoxService : Service() {
     }
 
     private fun removeOverlay() {
+        timeoutJob?.cancel()
         composeView?.let {
             if (it.isAttachedToWindow) {
                 windowManager.removeView(it)
@@ -217,6 +207,7 @@ class BlackBoxService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         Timber.d("BlackBoxService destroyed.")
+        serviceScope.cancel()
         unregisterReceiver(overlayReceiver)
         removeOverlay()
     }

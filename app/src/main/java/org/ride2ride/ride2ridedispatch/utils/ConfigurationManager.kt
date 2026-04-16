@@ -3,7 +3,6 @@ package org.ride2ride.ride2ridedispatch.utils
 import android.content.Context
 import com.google.gson.Gson
 import java.io.File
-import org.ride2ride.ride2ridedispatch.utils.FileLogger
 
 // Data model representing your Dashboard fields
 data class DispatchConfig(
@@ -19,6 +18,7 @@ class ConfigurationManager(val context: Context) {
     private val file = File(context.filesDir, "dispatch_config.json")
     private val gson = Gson()
 
+    @Suppress("unused")
     fun saveConfig(config: DispatchConfig) {
         try {
             val jsonString = gson.toJson(config)

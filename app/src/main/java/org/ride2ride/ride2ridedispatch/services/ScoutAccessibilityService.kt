@@ -3,13 +3,14 @@ package org.ride2ride.ride2ridedispatch.services
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.util.Log
 import android.view.Display
 import org.ride2ride.ride2ridedispatch.logic.ProcessorOCR
 import org.ride2ride.ride2ridedispatch.ui.BlackBoxOverlay
+import org.ride2ride.ride2ridedispatch.database.RideLedgerHelper
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import timber.log.Timber
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -20,6 +21,7 @@ class ScoutAccessibilityService : AccessibilityService() {
     private val tag = "ScoutService"
     private lateinit var ocrProcessor: ProcessorOCR
     private lateinit var overlay: BlackBoxOverlay
+    private lateinit var dbHelper: RideLedgerHelper
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
     private var lastScanTime = 0L
@@ -27,18 +29,16 @@ class ScoutAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Log.d(tag, "Ride2Ride Dispatch Service Connected")
+        Timber.tag(tag).d("Ride2Ride Dispatch Service Connected")
         ocrProcessor = ProcessorOCR()
         overlay = BlackBoxOverlay(this)
+        dbHelper = RideLedgerHelper.getInstance(this) // FIXED: Now uses Singleton
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         try {
             val prefs = getSharedPreferences("Ride2Ride_Prefs", MODE_PRIVATE)
-
-            // 1. Check Master Safety Switch from Dashboard
-            val isMonitoring = prefs.getBoolean("isMonitoring", false)
-            if (!isMonitoring) {
+            if (!prefs.getBoolean("isMonitoring", false)) {
                 overlay.hide()
                 return
             }
@@ -49,26 +49,25 @@ class ScoutAccessibilityService : AccessibilityService() {
             val rootNode = rootInActiveWindow ?: return
             val screenText = iterateNodes(rootNode)
 
-            // 2. Pull Dynamic Anchors from UI
-            val topAnchor1 = prefs.getString("top_anchor_1", "") ?: ""
-            val topAnchor2 = prefs.getString("top_anchor_2", "") ?: ""
-            val bottomAnchor = prefs.getString("bottom_anchor", "") ?: ""
+            val topAnchor1Raw = prefs.getString("top_anchor_1", "") ?: ""
+            val topAnchor2Raw = prefs.getString("top_anchor_2", "") ?: ""
+            val bottomAnchorRaw = prefs.getString("bottom_anchor", "") ?: ""
 
-            // 3. Trigger OCR ONLY if a configured Top Anchor is visible on screen
-            val hasTop1 = topAnchor1.isNotBlank() && screenText.contains(topAnchor1, ignoreCase = true)
-            val hasTop2 = topAnchor2.isNotBlank() && screenText.contains(topAnchor2, ignoreCase = true)
+            val topList1 = topAnchor1Raw.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            val topList2 = topAnchor2Raw.split(",").map { it.trim() }.filter { it.isNotBlank() }
 
-            if (hasTop1 || hasTop2) {
+            val hasTop1 = topList1.any { screenText.contains(it, ignoreCase = true) }
+            val hasTop2 = topList2.any { screenText.contains(it, ignoreCase = true) }
+            val isCompletionCardVisible = screenText.contains("Last", ignoreCase = true) && screenText.contains("trip", ignoreCase = true)
+
+            if (hasTop1 || hasTop2 || isCompletionCardVisible) {
                 lastScanTime = currentTime
-                performVisualCapture(topAnchor1, topAnchor2, bottomAnchor)
-            } else {
-                // No offer on screen, keep the dashboard clean
-                overlay.hide()
+                performVisualCapture(topAnchor1Raw, topAnchor2Raw, bottomAnchorRaw)
             }
+
         } catch (e: Exception) {
-            Log.e(tag, "Fatal error in onAccessibilityEvent", e)
+            Timber.tag(tag).e(e, "Fatal error in onAccessibilityEvent")
             writeErrorToFile(e, "onAccessibilityEvent")
-            try { overlay.hide() } catch (_: Exception) {} // Ensure overlay doesn't get stuck
         }
     }
 
@@ -77,70 +76,57 @@ class ScoutAccessibilityService : AccessibilityService() {
         if (node.text != null) sb.append(node.text).append(" ")
         for (i in 0 until node.childCount) {
             val child = node.getChild(i)
-            if (child != null) {
-                sb.append(iterateNodes(child))
-            }
+            if (child != null) sb.append(iterateNodes(child))
         }
         return sb.toString()
     }
 
-    private fun performVisualCapture(topAnchor1: String, topAnchor2: String, bottomAnchor: String) {
+    private fun performVisualCapture(top1: String, top2: String, bot: String) {
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     try {
-                        val bitmap = android.graphics.Bitmap.wrapHardwareBuffer(
-                            screenshot.hardwareBuffer,
-                            screenshot.colorSpace
-                        ) ?: return
-
+                        val bitmap = android.graphics.Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace) ?: return
                         val image = InputImage.fromBitmap(bitmap, 0)
                         recognizer.process(image)
                             .addOnSuccessListener { visionText ->
-                                // 4. Pass the anchors into the OCR engine to establish spatial boundaries
-                                val tripData = ocrProcessor.processVisionText(visionText, topAnchor1, topAnchor2, bottomAnchor)
+                                val rawTrip = ocrProcessor.processVisionText(visionText, top1, top2, bot)
 
-                                // If fare is found, the extraction was successful. Display the BlackBox.
-                                if (tripData.fare > 0) {
-                                    overlay.showOverlay(tripData)
+                                if (rawTrip.fare > 0) {
+                                    val prefs = getSharedPreferences("Ride2Ride_Prefs", MODE_PRIVATE)
+                                    val activeShiftId = prefs.getString("active_shift_id", "UNTAGGED") ?: "UNTAGGED"
+                                    val finalTrip = rawTrip.copy(shiftId = activeShiftId)
+
+                                    when {
+                                        finalTrip.isCompletionState -> {
+                                            Timber.tag(tag).i("Completion Card detected. Updating Payout.")
+                                            dbHelper.reconcileVerifiedTrip(finalTrip.type, finalTrip.fare)
+                                            overlay.showOverlay(finalTrip) // Show "VERIFIED" HUD
+                                        }
+                                        finalTrip.context.contains("SILENT_COMMIT") -> {
+                                            dbHelper.insertFullTrip(finalTrip)
+                                        }
+                                        else -> {
+                                            overlay.showOverlay(finalTrip)
+                                        }
+                                    }
                                 }
                             }
-                            .addOnFailureListener { e ->
-                                Log.e(tag, "OCR Failure: ${e.message}")
-                                writeErrorToFile(e, "OCR Failure")
-                            }
-                    } catch (e: Exception) {
-                        Log.e(tag, "Fatal error in screenshot onSuccess", e)
-                        writeErrorToFile(e, "performVisualCapture - onSuccess")
-                    }
+                            .addOnFailureListener { e -> writeErrorToFile(e, "OCR Failure") }
+                    } catch (e: Exception) { writeErrorToFile(e, "performVisualCapture - onSuccess") }
                 }
-
-                override fun onFailure(errorCode: Int) {
-                    Log.e(tag, "Screenshot Failed: $errorCode")
-                    writeErrorToFile(Exception("Screenshot Failed with code: $errorCode"), "performVisualCapture - onFailure")
-                }
+                override fun onFailure(errorCode: Int) { writeErrorToFile(Exception("Screenshot Failed"), "performVisualCapture - onFailure") }
             })
-        } catch (e: Exception) {
-            Log.e(tag, "Fatal error initiating screenshot", e)
-            writeErrorToFile(e, "performVisualCapture")
-        }
+        } catch (e: Exception) { writeErrorToFile(e, "performVisualCapture") }
     }
 
     private fun writeErrorToFile(e: Exception, location: String) {
         try {
             val file = File(filesDir, "ScoutService_CrashLog.txt")
-            val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            val timestamp = dateFormat.format(Date())
-            val stackTrace = Log.getStackTraceString(e)
-            val logMessage = "\n--- ERROR at $timestamp in $location ---\n$stackTrace\n"
-
-            file.appendText(logMessage)
-        } catch (ioException: Exception) {
-            Log.e(tag, "Failed to write error to file: ${ioException.message}")
-        }
+            val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            file.appendText("\n--- ERROR at $timestamp in $location ---\n${e.stackTraceToString()}\n")
+        } catch (_: Exception) {}
     }
 
-    override fun onInterrupt() {
-        Log.d(tag, "Service Interrupted")
-    }
+    override fun onInterrupt() { Timber.tag(tag).d("Service Interrupted") }
 }

@@ -5,22 +5,23 @@
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <uses-permission
-        android:name="android.permission.FOREGROUND_SERVICE"
-        tools:ignore="ForegroundServiceType" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <application
         android:name=".Ride2RideApplication"
         android:allowBackup="false"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Ride2RideDispatch"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         tools:targetApi="34">
 
         <activity
@@ -34,21 +35,36 @@
         </activity>
 
         <service
+            android:name=".services.BlackBoxService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|mediaProjection"
+            tools:ignore="ForegroundServiceType">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Tactical HUD for real-time financial metrics and safety auditing in a professional rideshare environment." />
+        </service>
+
+        <service
+            android:name=".services.CompletedOverlayService"
+            android:enabled="true"
+            android:exported="false" />
+
+        <service
             android:name=".services.ScoutAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:label="Ride2Ride Scout Dispatcher"
-            android:description="@string/service_description"
-            android:foregroundServiceType="mediaProjection"
-            android:exported="false"
-            tools:ignore="EnforceAccessibilityPolicy">
+            android:label="Ride2Ride Scout Engine"
+            android:description="@string/accessibility_service_description"
+            android:exported="true"
+            tools:ignore="AccessibilityService">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
             <meta-data
                 android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config"
-                tools:ignore="EnforceAccessibilityPolicy,Typos" />
+                android:resource="@xml/scout_accessibility_config" />
         </service>
 
     </application>
+
 </manifest>
